@@ -1,0 +1,10 @@
+{
+  "firestore": { "database": "(default)", "location": "europe-west1", "rules": "firestore.rules" },
+  "hosting": {
+    "public": ".",
+    "ignore": ["**/.*", "**/.*/**", "**/node_modules/**", "**/*.json", "**/*.md", "**/*.log", "firestore.rules"],
+    "headers": [
+      { "source": "**", "headers": [{ "key": "Cache-Control", "value": "no-cache" }] }
+    ]
+  }
+}

@@ -466,6 +466,19 @@ dialog h2 { margin: 0 0 14px; font-size: 19px; color: var(--ink); }
       </div>
     </div>
 
+    <div id="cloudSection" hidden>
+      <h2>Online storage</h2>
+      <div class="card">
+        <div class="setting">
+          <div><b id="cloudTitle"></b><p id="cloudDetail"></p></div>
+        </div>
+        <div class="btnrow" id="cloudActions">
+          <button class="btn primary" id="cloudIn" hidden>Sign in with Google</button>
+          <button class="btn" id="cloudOut" hidden>Sign out</button>
+        </div>
+      </div>
+    </div>
+
     <h2>Backup to GitHub</h2>
     <div class="card">
       <div class="setting">
@@ -615,6 +628,8 @@ function persist() {
 function save() {
   persist();
   if (sync.token && !sync.dirty) { sync.dirty = true; saveSync(); }
+  cloud.error = null;
+  reconcileSoon();
 }
 
 let state = load();
@@ -831,6 +846,145 @@ async function backupNow() {
     saveSync();
     renderSyncStatus();
   }
+}
+
+// ---------- online storage: Firestore, on Firebase Hosting only ----------
+// users/{uid} holds the settings and removed ids, users/{uid}/drinks/{id} one drink each.
+// The copy on this device stays the one being shown, so the app also works offline. Whenever
+// either side changes, both are merged and only the differences are written back.
+const CLOUD_KEY = 'drinktracker.cloud'; // uid whose drinks are on this device
+const FB_SDK = 'https://www.gstatic.com/firebasejs/13.5.1';
+const PREF_FIELDS = ['weeklyLimit', 'dayStartHour', 'weight', 'sex', 'startDay', 'prefsAt'];
+// status: none (not on Firebase) | offline | out | loading | on
+const cloud = { status: 'none', fb: null, user: null, drinks: null, profile: null, pending: 0, error: null, stop: [], timer: 0, starting: false };
+
+async function startCloud() {
+  if (cloud.fb || cloud.starting || location.protocol === 'file:') return;
+  cloud.starting = true;
+  try {
+    let res;
+    try { res = await fetch('/__/firebase/init.json', { cache: 'no-store' }); }
+    catch (e) { cloud.status = 'offline'; return; }
+    // Other hosts (GitHub Pages, a local server) have no such file: stay a local-only app.
+    const config = res.ok ? await res.json().catch(() => null) : null;
+    if (!config?.apiKey) return;
+    cloud.status = 'offline';
+    const [app, auth, store] = await Promise.all(['app', 'auth', 'firestore'].map(m => import(`${FB_SDK}/firebase-${m}.js`)));
+    const a = app.initializeApp(config);
+    cloud.fb = { ...auth, ...store, a: auth.getAuth(a), db: store.getFirestore(a) };
+    cloud.status = 'loading';
+    auth.onAuthStateChanged(cloud.fb.a, onCloudUser);
+  } catch (e) {
+    console.warn('Online storage unavailable', e);
+  } finally {
+    cloud.starting = false;
+    renderCloud();
+  }
+}
+
+function onCloudUser(user) {
+  cloud.stop.forEach(f => f());
+  Object.assign(cloud, { stop: [], user, drinks: null, profile: null, pending: 0, error: null, status: user ? 'loading' : 'out' });
+  if (!user) {
+    toast('Not signed in: drinks stay on this device only. Sign in under Settings.');
+    renderCloud();
+    return;
+  }
+  const { fb } = cloud;
+  // Never mix two people's drinks.
+  const owner = localStorage.getItem(CLOUD_KEY);
+  if (owner && owner !== user.uid) {
+    if (!confirm('This device holds drinks from another account. Replace them with the drinks of the account you just signed in to?')) {
+      fb.signOut(fb.a);
+      return;
+    }
+    state = defaults();
+    state.settings.startDay = todayKey();
+    persist();
+    render();
+  }
+  localStorage.setItem(CLOUD_KEY, user.uid);
+  const me = fb.doc(fb.db, 'users', user.uid);
+  const fail = err => { cloud.error = err.message; renderCloud(); };
+  // Nothing is compared before the server has answered, only then do we know what is stored.
+  const got = (key, read) => snap => {
+    if (cloud.user !== user || (cloud[key] === null && snap.metadata.fromCache)) return;
+    cloud[key] = read(snap);
+    reconcileSoon();
+  };
+  const opts = { includeMetadataChanges: true };
+  cloud.stop = [
+    fb.onSnapshot(fb.collection(me, 'drinks'), opts, got('drinks', s => s.docs.map(d => ({ ...d.data(), id: d.id }))), fail),
+    fb.onSnapshot(me, opts, got('profile', s => s.data() || {}), fail),
+  ];
+  renderCloud();
+}
+
+function reconcileSoon() {
+  if (!cloud.user) return;
+  clearTimeout(cloud.timer);
+  cloud.timer = setTimeout(reconcile, 60);
+}
+
+function reconcile() {
+  if (!cloud.user || !cloud.drinks || !cloud.profile) return;
+  cloud.status = 'on';
+  const remote = sanitizeData({ entries: cloud.drinks, deleted: cloud.profile.deleted, settings: cloud.profile.settings });
+  const before = serialize(state);
+  state = mergeData(state, remote);
+  if (serialize(state) !== before) { persist(); render(); }
+  if (!cloud.error) pushCloud(remote); // after a refused write, wait for the next change
+  renderCloud();
+}
+
+function pushCloud(remote) {
+  const { fb, user } = cloud;
+  const me = fb.doc(fb.db, 'users', user.uid);
+  const drinkRef = id => fb.doc(me, 'drinks', id);
+  const stored = new Set(cloud.drinks.map(e => e.id));
+  const known = new Set(remote.deleted), gone = new Set(state.deleted);
+  const ops = [];
+
+  const profile = {};
+  const newlyGone = state.deleted.filter(id => !known.has(id));
+  if (newlyGone.length) profile.deleted = fb.arrayUnion(...newlyGone);
+  const had = cloud.profile.settings || {};
+  if (PREF_FIELDS.some(k => (state.settings[k] ?? null) !== (had[k] ?? null))) {
+    profile.settings = Object.fromEntries(PREF_FIELDS.map(k => [k, state.settings[k] ?? null]));
+  }
+  if (Object.keys(profile).length) ops.push(b => b.set(me, profile, { merge: true }));
+  for (const e of state.entries) {
+    if (!stored.has(e.id)) ops.push(b => b.set(drinkRef(e.id), { ts: e.ts, cl: e.cl, abv: e.abv }));
+  }
+  for (const id of stored) if (gone.has(id)) ops.push(b => b.delete(drinkRef(id)));
+
+  for (let i = 0; i < ops.length; i += 400) { // a batch holds at most 500 writes
+    const batch = fb.writeBatch(fb.db);
+    ops.slice(i, i + 400).forEach(op => op(batch));
+    cloud.pending++;
+    batch.commit() // settles once the server has it, so not while offline
+      .catch(err => { if (cloud.user === user) { cloud.error = err.message; toast(`Online saving failed: ${err.message}`); } })
+      .finally(() => { if (cloud.user === user) { cloud.pending--; renderCloud(); } });
+  }
+}
+
+function renderCloud() {
+  if (view.tab !== 'settings') return;
+  const { status, user, pending, error } = cloud;
+  $('#cloudSection').hidden = status === 'none';
+  $('#cloudIn').hidden = status !== 'out';
+  $('#cloudOut').hidden = !user;
+  $('#cloudActions').hidden = status !== 'out' && !user;
+  const [title, detail, cls] =
+    status === 'offline' ? ['Offline', 'Drinks are saved on this device and go online the next time you are connected.']
+    : status === 'out' ? ['Not signed in', 'Sign in to save your drinks in the online database and see them on every device.']
+    : error ? [`⚠ ${error}`, user?.email || '', 'bad']
+    : status === 'loading' ? ['Connecting…', user?.email || '']
+    : pending ? [navigator.onLine ? 'Saving…' : 'Waiting for a connection', user.email]
+    : ['✓ All drinks saved online', user.email, 'ok'];
+  $('#cloudTitle').textContent = title;
+  $('#cloudTitle').className = cls || '';
+  $('#cloudDetail').textContent = detail;
 }
 
 // ---------- toast ----------
@@ -1220,7 +1374,7 @@ function renderTrends() {
   $('#stats').innerHTML = days ? [
     tile('Total', f1.format(total), 'std drinks'),
     tile('Per week', f1.format(total / days * 7), `average · guideline ${fN.format(state.settings.weeklyLimit)}`),
-    tile('Alcohol-free', `${free}<small> / ${days}</small>`, 'days'),
+    tile('Alcohol-free', `${f0.format(free / days * 100)}<small>%</small>`, 'of days'),
     tile('Heaviest day', f1.format(peak), peakKey ? fmtDate(peakKey, { weekday: 'short', day: 'numeric', month: 'short' }) : '—'),
   ].join('') : '<p class="hint">No tracked days in this range.</p>';
 
@@ -1238,6 +1392,7 @@ function renderSettings() {
   $('#backupInfo').textContent = `${state.entries.length} drinks stored on this phone. ` +
     (le ? `Last export: ${new Date(le).toLocaleDateString(LOCALE, { day: 'numeric', month: 'short', year: 'numeric' })}.` : 'Never exported.');
   renderSyncStatus();
+  renderCloud();
 }
 
 function renderSyncStatus() {
@@ -1430,6 +1585,20 @@ $('#limit').onchange = ev => {
   ev.target.value = fN.format(state.settings.weeklyLimit);
 };
 
+$('#cloudIn').onclick = async () => {
+  const { fb } = cloud;
+  try { await fb.signInWithPopup(fb.a, new fb.GoogleAuthProvider()); }
+  catch (err) {
+    if (!/popup-closed|cancelled-popup/.test(err.code)) toast(`Sign-in failed: ${err.message}`);
+  }
+};
+$('#cloudOut').onclick = () => {
+  if (cloud.pending && !confirm('Some drinks are not saved online yet. They stay on this device. Sign out anyway?')) return;
+  cloud.fb.signOut(cloud.fb.a);
+};
+addEventListener('online', () => { startCloud(); renderCloud(); });
+addEventListener('offline', renderCloud);
+
 $('#syncForm').onsubmit = async ev => {
   ev.preventDefault();
   const repo = $('#syncRepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/(\.git|\/)$/, '');
@@ -1513,6 +1682,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 
 if (sync.repo) $('#syncRepo').value = sync.repo;
 showTab('log');
+startCloud();
 </script>
 </body>
 </html>

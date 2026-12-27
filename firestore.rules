@@ -1,0 +1,22 @@
+rules_version = '2';
+
+// Everyone can only reach their own data: users/{uid} (settings, removed ids)
+// and users/{uid}/drinks/{id} (one document per drink). Everything else is denied.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+
+      match /drinks/{id} {
+        allow read, delete: if request.auth != null && request.auth.uid == uid;
+        allow create, update: if request.auth != null && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['ts', 'cl', 'abv'])
+          && request.resource.data.ts is number
+          && request.resource.data.cl is number
+          && request.resource.data.cl > 0 && request.resource.data.cl <= 300
+          && request.resource.data.abv is number
+          && request.resource.data.abv > 0 && request.resource.data.abv <= 100;
+      }
+    }
+  }
+}
